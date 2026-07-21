@@ -39,18 +39,20 @@ class Config:
     min_price: float = 10.0
     min_avg_volume: float = 200_000
     min_dollar_volume: float = 3_000_000
-    min_rs: int = 80
+    min_rs: int = 75
     high52_ratio: float = 0.75
     entry_buffer_pct: float = 0.001
     max_chase_pct: float = 0.05
     max_structure_risk_pct: float = 7.0
-    breakout_volume_ratio: float = 1.5
+    breakout_volume_ratio: float = 1.2
     min_vcp_score: int = 6
     max_holding_days: int = 90
     target1_r: float = 2.0
     target2_r: float = 3.0
     partial_at_target1: float = 0.5
-    market_filter_enabled: bool = True
+    market_filter_enabled: bool = False
+    hot_setup_max_days: int = 10
+    hot_setup_distance_pct: float = 0.04
 
 
 def parse_date(value: str, field_name: str) -> pd.Timestamp:
@@ -79,8 +81,8 @@ def clean_ticker(value: object) -> str:
 
 
 REQUEST_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; MinerviniBacktest/1.0)",
-    "Accept": "text/csv,text/plain,*/*;q=0.8",
+    "User-Agent": "Mozilla/5.0 (compatible; MinerviniBacktest/2.0)",
+    "Accept": "text/csv,text/plain,text/html,*/*;q=0.8",
 }
 
 UNIVERSE_SOURCES = {
@@ -112,9 +114,7 @@ def read_universe_csv(index_name: str) -> List[str]:
                 raise ValueError(f"티커 열을 찾지 못했습니다: {list(frame.columns)}")
             values = sorted({clean_ticker(x) for x in frame[column].dropna()})
             if len(values) < minimum:
-                raise ValueError(
-                    f"구성종목 수가 부족합니다: {index_name} {len(values)}개"
-                )
+                raise ValueError(f"구성종목 수 부족: {index_name} {len(values)}개")
             print(f"{index_name} 구성종목 수집: {len(values)}개")
             return values
         except Exception as exc:
@@ -122,7 +122,7 @@ def read_universe_csv(index_name: str) -> List[str]:
             print(f"{index_name} 다운로드 재시도 {attempt}/3: {exc}")
             if attempt < 3:
                 time.sleep(attempt * 3)
-    raise RuntimeError(f"{index_name} 구성종목을 가져오지 못했습니다: {last_error}")
+    raise RuntimeError(f"{index_name} 구성종목 수집 실패: {last_error}")
 
 
 def get_universe(name: str) -> List[str]:
@@ -300,10 +300,14 @@ def analyze_pattern(frame: pd.DataFrame, i: int, cfg: Config) -> Optional[dict]:
         section = window.iloc[a:b]
         ranges.append(section.High.max() / section.Low.min() - 1)
     contraction = ranges[0] > ranges[1] > ranges[2]
+    distance_from_pivot = float(row.Close / pivot - 1) if pivot > 0 else -999.0
     breakout = bool(
         row.Close >= pivot * (1 + cfg.entry_buffer_pct)
         and row.Close <= pivot * (1 + cfg.max_chase_pct)
         and row.Volume >= row.Vol_MA50 * cfg.breakout_volume_ratio
+    )
+    hot_setup = bool(
+        -cfg.hot_setup_distance_pct <= distance_from_pivot < cfg.entry_buffer_pct
     )
     checks = [
         contraction,
@@ -321,6 +325,8 @@ def analyze_pattern(frame: pd.DataFrame, i: int, cfg: Config) -> Optional[dict]:
         "pivot": pivot,
         "score": int(sum(bool(x) for x in checks)),
         "breakout": breakout,
+        "hot_setup": hot_setup,
+        "distance_from_pivot": distance_from_pivot,
         "stop": stop,
         "risk_pct": risk_pct,
         "volume_ratio": float(row.Volume / row.Vol_MA50),
@@ -401,119 +407,11 @@ def max_drawdown(equity: pd.Series) -> float:
     return float((equity / equity.cummax() - 1).min() * 100)
 
 
-def run_backtest(cfg: Config) -> Tuple[pd.DataFrame, pd.DataFrame, dict]:
-    start, end = validate_dates(cfg)
-    download_start = start - pd.Timedelta(days=cfg.warmup_days)
-    tickers = get_universe(cfg.universe)
-    print(f"유니버스 {len(tickers)}개 | 백테스트 {start.date()} ~ {end.date()}")
-    data = download_prices(tickers, download_start, end, cfg)
-    if "SPY" not in data or "QQQ" not in data:
-        raise RuntimeError("SPY 또는 QQQ 가격 데이터가 없습니다.")
-
-    dates = make_evaluation_dates(data["SPY"], start, end, cfg.frequency)
-    cash = cfg.initial_cash
-    locked_until: Dict[str, pd.Timestamp] = {}
-    trades: List[dict] = []
-    equity_rows: List[dict] = []
-
-    for count, signal_date in enumerate(dates, 1):
-        state = market_state(data, signal_date)
-        ratings = calculate_rs(data, tickers, signal_date)
-        candidates = []
-        for ticker, rs in ratings.items():
-            frame = data.get(ticker)
-            if frame is None or locked_until.get(ticker, pd.Timestamp.min) >= signal_date:
-                continue
-            i = index_at_or_before(frame, signal_date)
-            if i is None or not passes_trend(frame, i, rs, cfg):
-                continue
-            pattern = analyze_pattern(frame, i, cfg)
-            if not pattern or not pattern["breakout"] or pattern["score"] < cfg.min_vcp_score:
-                continue
-            if not 0 < pattern["risk_pct"] <= cfg.max_structure_risk_pct:
-                continue
-            quality = rs + pattern["score"] * 3 + min(pattern["volume_ratio"], 3) * 2
-            candidates.append((quality, ticker, rs, pattern))
-
-        if cfg.market_filter_enabled and state == "RED":
-            candidates = []
-        candidates.sort(reverse=True)
-
-        for quality, ticker, rs, pattern in candidates[:cfg.max_positions]:
-            frame = data[ticker]
-            entry_i = next_index(frame, signal_date)
-            if entry_i is None:
-                continue
-            planned_entry = pattern["pivot"] * (1 + cfg.entry_buffer_pct)
-            risk_per_share = planned_entry - pattern["stop"]
-            if risk_per_share <= 0:
-                continue
-            risk_shares = math.floor((cash * cfg.account_risk_pct) / risk_per_share)
-            cap_shares = math.floor((cash * cfg.max_position_pct) / planned_entry)
-            shares = min(risk_shares, cap_shares)
-            if shares < 1:
-                continue
-            result = simulate_trade(frame, entry_i, planned_entry, pattern["stop"], shares, cfg)
-            if result["cancelled"]:
-                continue
-            cash += result["pnl"]
-            locked_until[ticker] = pd.Timestamp(result["exit_date"])
-            trades.append({
-                "ticker": ticker,
-                "signal_date": str(signal_date.date()),
-                "market_state": state,
-                "rs_rating": rs,
-                "vcp_score": pattern["score"],
-                "quality_score": round(quality, 2),
-                "pivot": pattern["pivot"],
-                "breakout_volume_ratio": pattern["volume_ratio"],
-                **result,
-                "equity_after_trade": cash,
-            })
-        equity_rows.append({
-            "date": str(signal_date.date()),
-            "equity": cash,
-            "market_state": state,
-            "signals": len(candidates),
-        })
-        if count % 20 == 0:
-            print(f"평가 {count}/{len(dates)} | 거래 {len(trades)} | 자산 ${cash:,.2f}")
-
-    trades_df = pd.DataFrame(trades)
-    equity_df = pd.DataFrame(equity_rows)
-    calendar_years = max((end - start).days / 365.25, 1 / 365.25)
-    summary = {
-        "start_date": str(start.date()),
-        "end_date": str(end.date()),
-        "universe": cfg.universe,
-        "frequency": cfg.frequency,
-        "initial_cash": cfg.initial_cash,
-        "final_equity": cash,
-        "total_return_pct": (cash / cfg.initial_cash - 1) * 100,
-        "cagr_pct": ((cash / cfg.initial_cash) ** (1 / calendar_years) - 1) * 100,
-        "max_drawdown_pct": max_drawdown(equity_df["equity"]) if not equity_df.empty else 0.0,
-        "trades": int(len(trades_df)),
-        "survivorship_bias_warning": True,
-        "config": asdict(cfg),
-    }
-    if not trades_df.empty:
-        wins = trades_df[trades_df.pnl > 0]
-        losses = trades_df[trades_df.pnl < 0]
-        gross_loss = float(-losses.pnl.sum())
-        summary.update({
-            "win_rate_pct": float((trades_df.pnl > 0).mean() * 100),
-            "profit_factor": float(wins.pnl.sum()) / gross_loss if gross_loss > 0 else None,
-            "avg_trade_pct": float(trades_df.return_pct.mean()),
-            "median_trade_pct": float(trades_df.return_pct.median()),
-            "avg_holding_days": float(trades_df.holding_days.mean()),
-        })
-    return trades_df, equity_df, summary
-
-
 
 @dataclass
 class Position:
     ticker: str
+    setup_type: str
     signal_date: pd.Timestamp
     entry_date: pd.Timestamp
     entry_price: float
@@ -523,7 +421,6 @@ class Position:
     initial_stop: float
     target1: float
     target2: float
-    risk_per_share: float
     invested_cost: float
     realized_pnl: float = 0.0
     target1_done: bool = False
@@ -538,17 +435,14 @@ def bar_on(frame: pd.DataFrame, dt: pd.Timestamp) -> Optional[pd.Series]:
     if dt not in frame.index:
         return None
     row = frame.loc[dt]
-    if isinstance(row, pd.DataFrame):
-        row = row.iloc[-1]
-    return row
+    return row.iloc[-1] if isinstance(row, pd.DataFrame) else row
 
 
 def close_at_or_before(frame: pd.DataFrame, dt: pd.Timestamp) -> Optional[float]:
     i = index_at_or_before(frame, dt)
-    if i is None:
+    if i is None or pd.isna(frame.Close.iloc[i]):
         return None
-    value = frame.Close.iloc[i]
-    return None if pd.isna(value) else float(value)
+    return float(frame.Close.iloc[i])
 
 
 def portfolio_equity(cash: float, positions: Dict[str, Position],
@@ -562,19 +456,19 @@ def portfolio_equity(cash: float, positions: Dict[str, Position],
 
 
 def sell_shares(position: Position, quantity: int, fill: float,
-                cfg: Config) -> Tuple[float, float]:
+                cfg: Config) -> float:
     quantity = min(quantity, position.shares_remaining)
     proceeds = quantity * fill - cfg.commission
-    pnl = quantity * (fill - position.entry_price) - cfg.commission
+    position.realized_pnl += quantity * (fill - position.entry_price) - cfg.commission
     position.shares_remaining -= quantity
-    position.realized_pnl += pnl
-    return proceeds, pnl
+    return proceeds
 
 
-def close_trade_record(position: Position, exit_date: pd.Timestamp,
-                       exit_price: float, exit_reason: str) -> dict:
+def trade_record(position: Position, exit_date: pd.Timestamp,
+                 exit_price: float, exit_reason: str) -> dict:
     return {
         "ticker": position.ticker,
+        "setup_type": position.setup_type,
         "signal_date": str(position.signal_date.date()),
         "entry_date": str(position.entry_date.date()),
         "exit_date": str(exit_date.date()),
@@ -596,7 +490,6 @@ def close_trade_record(position: Position, exit_date: pd.Timestamp,
 
 
 def run_backtest(cfg: Config) -> Tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """현금과 동시 보유 종목을 날짜 순서대로 처리하는 이벤트 기반 백테스트."""
     start, end = validate_dates(cfg)
     download_start = start - pd.Timedelta(days=cfg.warmup_days)
     tickers = get_universe(cfg.universe)
@@ -614,223 +507,199 @@ def run_backtest(cfg: Config) -> Tuple[pd.DataFrame, pd.DataFrame, dict]:
 
     cash = float(cfg.initial_cash)
     positions: Dict[str, Position] = {}
-    pending_orders: List[dict] = []
+    pending_orders: Dict[str, dict] = {}
     trades: List[dict] = []
     equity_rows: List[dict] = []
 
     for day_number, dt in enumerate(trading_days, 1):
-        # 1) 기존 포지션의 시가 갭 손절. 이 현금은 당일 신규 주문에 사용 가능하다.
+        # 기존 포지션의 시가 갭 손절
         for ticker in list(positions):
-            position = positions[ticker]
+            pos = positions[ticker]
+            row = bar_on(data[ticker], dt)
+            if row is not None and float(row.Open) <= pos.stop:
+                fill = float(row.Open) * (1 - cfg.slippage_pct)
+                cash += sell_shares(pos, pos.shares_remaining, fill, cfg)
+                trades.append(trade_record(pos, dt, fill, "GAP_STOP"))
+                del positions[ticker]
+
+        # 주문 체결: BREAKOUT은 다음 시가, HOT_SETUP은 유효기간 내 피벗 매수스톱
+        for ticker in list(pending_orders):
+            order = pending_orders[ticker]
+            if ticker in positions:
+                del pending_orders[ticker]
+                continue
+            if order["eligible_date"] > dt:
+                continue
+            if order["days_alive"] >= order["max_days"]:
+                del pending_orders[ticker]
+                continue
             row = bar_on(data[ticker], dt)
             if row is None:
                 continue
-            opening = float(row.Open)
-            if opening <= position.stop:
-                fill = opening * (1 - cfg.slippage_pct)
-                proceeds, _ = sell_shares(position, position.shares_remaining, fill, cfg)
-                cash += proceeds
-                trades.append(close_trade_record(position, dt, fill, "GAP_STOP"))
-                del positions[ticker]
+            order["days_alive"] += 1
+            opening, high = float(row.Open), float(row.High)
+            trigger = float(order["planned_entry"])
 
-        # 2) 전일 종가 신호를 오늘 시가에 체결한다.
-        if pending_orders:
-            pending_orders.sort(key=lambda x: x["quality_score"], reverse=True)
-            for order in pending_orders:
-                if len(positions) >= cfg.max_positions:
-                    break
-                ticker = order["ticker"]
-                if ticker in positions:
-                    continue
-                row = bar_on(data[ticker], dt)
-                if row is None:
-                    continue
-                opening = float(row.Open)
-                planned_entry = float(order["planned_entry"])
-                if opening > planned_entry * (1 + cfg.max_chase_pct):
-                    continue
-                entry = max(opening, planned_entry) * (1 + cfg.slippage_pct)
-                stop = min(float(order["planned_stop"]), entry * 0.99)
-                risk_per_share = entry - stop
-                if risk_per_share <= 0:
-                    continue
+            if order["setup_type"] == "HOT_SETUP" and high < trigger:
+                continue
+            if opening > trigger * (1 + cfg.max_chase_pct):
+                del pending_orders[ticker]
+                continue
 
-                equity_before_entry = portfolio_equity(cash, positions, data, dt)
-                risk_shares = math.floor(
-                    equity_before_entry * cfg.account_risk_pct / risk_per_share
-                )
-                cap_shares = math.floor(
-                    equity_before_entry * cfg.max_position_pct / entry
-                )
-                cash_shares = math.floor(
-                    max(0.0, cash - cfg.commission) / entry
-                )
-                shares = min(risk_shares, cap_shares, cash_shares)
-                if shares < 1:
-                    continue
+            entry = max(opening, trigger) * (1 + cfg.slippage_pct)
+            stop = min(float(order["planned_stop"]), entry * 0.99)
+            risk_per_share = entry - stop
+            if risk_per_share <= 0:
+                del pending_orders[ticker]
+                continue
+            equity = portfolio_equity(cash, positions, data, dt)
+            shares = min(
+                math.floor(equity * cfg.account_risk_pct / risk_per_share),
+                math.floor(equity * cfg.max_position_pct / entry),
+                math.floor(max(0.0, cash - cfg.commission) / entry),
+            )
+            if shares < 1 or len(positions) >= cfg.max_positions:
+                continue
+            cost = shares * entry + cfg.commission
+            cash -= cost
+            positions[ticker] = Position(
+                ticker=ticker,
+                setup_type=order["setup_type"],
+                signal_date=order["signal_date"],
+                entry_date=dt,
+                entry_price=entry,
+                shares_initial=shares,
+                shares_remaining=shares,
+                stop=stop,
+                initial_stop=stop,
+                target1=entry + cfg.target1_r * risk_per_share,
+                target2=entry + cfg.target2_r * risk_per_share,
+                invested_cost=cost,
+                rs_rating=order["rs_rating"],
+                vcp_score=order["vcp_score"],
+                quality_score=order["quality_score"],
+                market_state=order["market_state"],
+            )
+            del pending_orders[ticker]
 
-                cost = shares * entry + cfg.commission
-                cash -= cost
-                positions[ticker] = Position(
-                    ticker=ticker,
-                    signal_date=order["signal_date"],
-                    entry_date=dt,
-                    entry_price=entry,
-                    shares_initial=shares,
-                    shares_remaining=shares,
-                    stop=stop,
-                    initial_stop=stop,
-                    target1=entry + cfg.target1_r * risk_per_share,
-                    target2=entry + cfg.target2_r * risk_per_share,
-                    risk_per_share=risk_per_share,
-                    invested_cost=cost,
-                    rs_rating=order["rs_rating"],
-                    vcp_score=order["vcp_score"],
-                    quality_score=order["quality_score"],
-                    market_state=order["market_state"],
-                )
-            pending_orders = []
-
-        # 3) 장중 손절 및 익절. 같은 날 둘 다 닿으면 손절을 우선한다.
+        # 장중 손절, 2R 절반 익절, 본전스톱, 3R 전량 익절
         for ticker in list(positions):
-            position = positions[ticker]
+            pos = positions[ticker]
             row = bar_on(data[ticker], dt)
             if row is None:
                 continue
             low, high, opening = float(row.Low), float(row.High), float(row.Open)
-            position.holding_days += 1
-
-            if low <= position.stop:
-                fill = min(opening, position.stop) * (1 - cfg.slippage_pct)
-                proceeds, _ = sell_shares(position, position.shares_remaining, fill, cfg)
-                cash += proceeds
-                trades.append(close_trade_record(position, dt, fill, "STOP"))
+            pos.holding_days += 1
+            if low <= pos.stop:
+                fill = min(opening, pos.stop) * (1 - cfg.slippage_pct)
+                cash += sell_shares(pos, pos.shares_remaining, fill, cfg)
+                trades.append(trade_record(pos, dt, fill, "STOP"))
                 del positions[ticker]
                 continue
-
-            if not position.target1_done and high >= position.target1:
-                quantity = min(
-                    max(1, int(position.shares_initial * cfg.partial_at_target1)),
-                    position.shares_remaining,
-                )
-                fill = max(opening, position.target1) * (1 - cfg.slippage_pct)
-                proceeds, _ = sell_shares(position, quantity, fill, cfg)
-                cash += proceeds
-                position.target1_done = True
-                position.stop = max(position.stop, position.entry_price)
-
-            if ticker in positions and position.target1_done and high >= position.target2:
-                fill = max(opening, position.target2) * (1 - cfg.slippage_pct)
-                proceeds, _ = sell_shares(position, position.shares_remaining, fill, cfg)
-                cash += proceeds
-                trades.append(close_trade_record(position, dt, fill, "TARGET2"))
+            if not pos.target1_done and high >= pos.target1:
+                qty = min(max(1, int(pos.shares_initial * cfg.partial_at_target1)), pos.shares_remaining)
+                fill = max(opening, pos.target1) * (1 - cfg.slippage_pct)
+                cash += sell_shares(pos, qty, fill, cfg)
+                pos.target1_done = True
+                pos.stop = max(pos.stop, pos.entry_price)
+            if ticker in positions and pos.target1_done and high >= pos.target2:
+                fill = max(opening, pos.target2) * (1 - cfg.slippage_pct)
+                cash += sell_shares(pos, pos.shares_remaining, fill, cfg)
+                trades.append(trade_record(pos, dt, fill, "TARGET2"))
                 del positions[ticker]
                 continue
-
-            if ticker in positions and position.holding_days >= cfg.max_holding_days:
+            if ticker in positions and pos.holding_days >= cfg.max_holding_days:
                 fill = float(row.Close) * (1 - cfg.slippage_pct)
-                proceeds, _ = sell_shares(position, position.shares_remaining, fill, cfg)
-                cash += proceeds
-                trades.append(close_trade_record(position, dt, fill, "MAX_HOLD"))
+                cash += sell_shares(pos, pos.shares_remaining, fill, cfg)
+                trades.append(trade_record(pos, dt, fill, "MAX_HOLD"))
                 del positions[ticker]
 
-        # 4) 종가 기준 신호를 만들고 다음 거래일 주문으로 넘긴다.
+        # 종가 신호: BREAKOUT 주문과 HOT_SETUP 피벗 매수스톱 주문 생성
         if dt in signal_days:
             state = market_state(data, dt)
             ratings = calculate_rs(data, tickers, dt)
-            orders = []
             if not (cfg.market_filter_enabled and state == "RED"):
-                for ticker, rs in ratings.items():
-                    if ticker in positions:
-                        continue
-                    frame = data.get(ticker)
-                    if frame is None:
-                        continue
-                    i = index_at_or_before(frame, dt)
-                    if i is None or not passes_trend(frame, i, rs, cfg):
-                        continue
-                    pattern = analyze_pattern(frame, i, cfg)
-                    if (
-                        not pattern
-                        or not pattern["breakout"]
-                        or pattern["score"] < cfg.min_vcp_score
-                        or not 0 < pattern["risk_pct"] <= cfg.max_structure_risk_pct
-                    ):
-                        continue
-                    quality = (
-                        rs + pattern["score"] * 3
-                        + min(pattern["volume_ratio"], 3) * 2
-                    )
-                    orders.append({
-                        "ticker": ticker,
-                        "signal_date": dt,
-                        "planned_entry": pattern["pivot"] * (1 + cfg.entry_buffer_pct),
-                        "planned_stop": pattern["stop"],
-                        "rs_rating": rs,
-                        "vcp_score": pattern["score"],
-                        "quality_score": round(quality, 2),
-                        "market_state": state,
-                    })
-            pending_orders = sorted(
-                orders, key=lambda x: x["quality_score"], reverse=True
-            )
+                next_pos = trading_days.index(dt) + 1
+                if next_pos < len(trading_days):
+                    eligible_date = trading_days[next_pos]
+                    for ticker, rs in ratings.items():
+                        if ticker in positions:
+                            continue
+                        frame = data.get(ticker)
+                        if frame is None:
+                            continue
+                        i = index_at_or_before(frame, dt)
+                        if i is None or not passes_trend(frame, i, rs, cfg):
+                            continue
+                        pattern = analyze_pattern(frame, i, cfg)
+                        if not pattern or pattern["score"] < cfg.min_vcp_score:
+                            continue
+                        if not 0 < pattern["risk_pct"] <= cfg.max_structure_risk_pct:
+                            continue
+                        if pattern["breakout"]:
+                            setup_type, max_days = "BREAKOUT", 1
+                        elif pattern["hot_setup"]:
+                            setup_type, max_days = "HOT_SETUP", cfg.hot_setup_max_days
+                        else:
+                            continue
+                        quality = rs + pattern["score"] * 3 + min(pattern["volume_ratio"], 3) * 2
+                        new_order = {
+                            "ticker": ticker,
+                            "setup_type": setup_type,
+                            "signal_date": dt,
+                            "eligible_date": eligible_date,
+                            "days_alive": 0,
+                            "max_days": max_days,
+                            "planned_entry": pattern["pivot"] * (1 + cfg.entry_buffer_pct),
+                            "planned_stop": pattern["stop"],
+                            "rs_rating": rs,
+                            "vcp_score": pattern["score"],
+                            "quality_score": round(quality, 2),
+                            "market_state": state,
+                        }
+                        old = pending_orders.get(ticker)
+                        if old is None or setup_type == "BREAKOUT" or new_order["quality_score"] > old["quality_score"]:
+                            pending_orders[ticker] = new_order
 
         equity = portfolio_equity(cash, positions, data, dt)
         equity_rows.append({
-            "date": str(dt.date()),
-            "cash": cash,
-            "positions": len(positions),
-            "market_value": equity - cash,
-            "equity": equity,
+            "date": str(dt.date()), "cash": cash, "positions": len(positions),
+            "market_value": equity - cash, "equity": equity,
             "pending_orders": len(pending_orders),
         })
         if day_number % 20 == 0:
-            print(
-                f"진행 {day_number}/{len(trading_days)} | "
-                f"보유 {len(positions)} | 완료거래 {len(trades)} | 자산 ${equity:,.2f}"
-            )
+            print(f"진행 {day_number}/{len(trading_days)} | 보유 {len(positions)} | 거래 {len(trades)} | 자산 ${equity:,.2f}")
 
-    # 5) 종료일 종가에 모든 잔여 포지션을 강제 청산한다.
+    # 종료일 종가 강제 청산
     last_day = trading_days[-1]
     for ticker in list(positions):
-        position = positions[ticker]
+        pos = positions[ticker]
         row = bar_on(data[ticker], last_day)
         if row is None:
             continue
         fill = float(row.Close) * (1 - cfg.slippage_pct)
-        proceeds, _ = sell_shares(position, position.shares_remaining, fill, cfg)
-        cash += proceeds
-        trades.append(close_trade_record(position, last_day, fill, "END_DATE"))
+        cash += sell_shares(pos, pos.shares_remaining, fill, cfg)
+        trades.append(trade_record(pos, last_day, fill, "END_DATE"))
         del positions[ticker]
 
     trades_df = pd.DataFrame(trades)
     equity_df = pd.DataFrame(equity_rows)
     if not equity_df.empty:
-        equity_df.loc[equity_df.index[-1], "cash"] = cash
-        equity_df.loc[equity_df.index[-1], "positions"] = 0
-        equity_df.loc[equity_df.index[-1], "market_value"] = 0.0
-        equity_df.loc[equity_df.index[-1], "equity"] = cash
-
-    calendar_years = max((end - start).days / 365.25, 1 / 365.25)
+        equity_df.loc[equity_df.index[-1], ["cash", "market_value", "equity", "positions"]] = [cash, 0.0, cash, 0]
+    years = max((end - start).days / 365.25, 1 / 365.25)
     summary = {
-        "start_date": str(start.date()),
-        "end_date": str(end.date()),
-        "universe": cfg.universe,
-        "frequency": cfg.frequency,
-        "initial_cash": cfg.initial_cash,
-        "final_equity": cash,
+        "start_date": str(start.date()), "end_date": str(end.date()),
+        "universe": cfg.universe, "frequency": cfg.frequency,
+        "initial_cash": cfg.initial_cash, "final_equity": cash,
         "total_return_pct": (cash / cfg.initial_cash - 1) * 100,
-        "cagr_pct": ((cash / cfg.initial_cash) ** (1 / calendar_years) - 1) * 100,
+        "cagr_pct": ((cash / cfg.initial_cash) ** (1 / years) - 1) * 100,
         "max_drawdown_pct": max_drawdown(equity_df["equity"]),
-        "trades": int(len(trades_df)),
-        "max_concurrent_positions": cfg.max_positions,
-        "event_driven_portfolio": True,
-        "survivorship_bias_warning": True,
-        "config": asdict(cfg),
+        "trades": int(len(trades_df)), "event_driven_portfolio": True,
+        "entry_setups": ["BREAKOUT", "HOT_SETUP"],
+        "survivorship_bias_warning": True, "config": asdict(cfg),
     }
     if not trades_df.empty:
-        wins = trades_df[trades_df.pnl > 0]
-        losses = trades_df[trades_df.pnl < 0]
+        wins, losses = trades_df[trades_df.pnl > 0], trades_df[trades_df.pnl < 0]
         gross_loss = float(-losses.pnl.sum())
         summary.update({
             "win_rate_pct": float((trades_df.pnl > 0).mean() * 100),
@@ -838,8 +707,13 @@ def run_backtest(cfg: Config) -> Tuple[pd.DataFrame, pd.DataFrame, dict]:
             "avg_trade_pct": float(trades_df.return_pct.mean()),
             "median_trade_pct": float(trades_df.return_pct.median()),
             "avg_holding_days": float(trades_df.holding_days.mean()),
+            "setup_stats": trades_df.groupby("setup_type").agg(
+                trades=("ticker", "count"), pnl=("pnl", "sum"),
+                avg_return_pct=("return_pct", "mean")
+            ).round(4).to_dict("index"),
         })
     return trades_df, equity_df, summary
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="날짜 범위 지정 미너비니 백테스트")
