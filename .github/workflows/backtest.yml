@@ -1,0 +1,224 @@
+name: Minervini 3Y Backtest
+
+on:
+  # GitHub Actions 화면에서 수동 실행
+  workflow_dispatch:
+    inputs:
+      universe:
+        description: "백테스트 종목 유니버스"
+        required: true
+        default: "SP500"
+        type: choice
+        options:
+          - SP500
+          - NASDAQ100
+          - COMBINED
+          - CSV
+
+      years:
+        description: "백테스트 기간, 연 단위"
+        required: true
+        default: "3"
+        type: string
+
+      frequency:
+        description: "신호 평가 주기"
+        required: true
+        default: "W-FRI"
+        type: choice
+        options:
+          - W-FRI
+          - D
+
+      initial_cash:
+        description: "초기 투자금, USD"
+        required: true
+        default: "100000"
+        type: string
+
+  # 매주 토요일 00:15 UTC 자동 실행
+  # 한국시간 기준 매주 토요일 오전 9:15
+  schedule:
+    - cron: "15 0 * * 6"
+
+
+# 저장소 파일은 읽기 권한만 부여
+permissions:
+  contents: read
+
+
+# 동일 저장소에서 백테스트가 중복 실행되는 것을 방지
+concurrency:
+  group: minervini-backtest
+  cancel-in-progress: false
+
+
+jobs:
+  backtest:
+    name: Run 3-Year Backtest
+
+    runs-on: ubuntu-latest
+
+    # COMBINED 또는 일별 평가 실행시간 고려
+    timeout-minutes: 180
+
+    steps:
+      # 1. 저장소 파일 불러오기
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Python 설치
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # 3. Python 및 pip 버전 확인
+      - name: Check Python environment
+        run: |
+          python --version
+          pip --version
+
+      # 4. 필요 패키지 설치
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 5. 백테스트 코드 문법 확인
+      - name: Validate backtest code
+        run: |
+          python -m py_compile backtest.py
+
+      # 6. 실행조건 설정
+      #
+      # 수동 실행:
+      # 사용자가 입력한 값을 사용
+      #
+      # 예약 실행:
+      # 기본값 SP500, 3년, 주간 평가, USD 100,000 사용
+      - name: Set backtest parameters
+        id: parameters
+        shell: bash
+        env:
+          INPUT_UNIVERSE: ${{ github.event.inputs.universe }}
+          INPUT_YEARS: ${{ github.event.inputs.years }}
+          INPUT_FREQUENCY: ${{ github.event.inputs.frequency }}
+          INPUT_INITIAL_CASH: ${{ github.event.inputs.initial_cash }}
+        run: |
+          UNIVERSE="${INPUT_UNIVERSE:-SP500}"
+          YEARS="${INPUT_YEARS:-3}"
+          FREQUENCY="${INPUT_FREQUENCY:-W-FRI}"
+          INITIAL_CASH="${INPUT_INITIAL_CASH:-100000}"
+
+          echo "universe=$UNIVERSE" >> "$GITHUB_OUTPUT"
+          echo "years=$YEARS" >> "$GITHUB_OUTPUT"
+          echo "frequency=$FREQUENCY" >> "$GITHUB_OUTPUT"
+          echo "initial_cash=$INITIAL_CASH" >> "$GITHUB_OUTPUT"
+
+          echo "=========================================="
+          echo "Backtest parameters"
+          echo "Universe     : $UNIVERSE"
+          echo "Years        : $YEARS"
+          echo "Frequency    : $FREQUENCY"
+          echo "Initial cash : $INITIAL_CASH"
+          echo "=========================================="
+
+      # 7. 결과 저장 폴더 생성
+      - name: Create results directory
+        run: |
+          mkdir -p results
+
+      # 8. 백테스트 실행
+      - name: Run Minervini backtest
+        shell: bash
+        env:
+          UNIVERSE: ${{ steps.parameters.outputs.universe }}
+          YEARS: ${{ steps.parameters.outputs.years }}
+          FREQUENCY: ${{ steps.parameters.outputs.frequency }}
+          INITIAL_CASH: ${{ steps.parameters.outputs.initial_cash }}
+        run: |
+          set -euo pipefail
+
+          if [ "$UNIVERSE" = "CSV" ]; then
+            if [ ! -f "tickers.csv" ]; then
+              echo "::error::Universe가 CSV이지만 저장소 루트에 tickers.csv가 없습니다."
+              exit 1
+            fi
+
+            python backtest.py \
+              --universe "$UNIVERSE" \
+              --ticker-csv tickers.csv \
+              --years "$YEARS" \
+              --frequency "$FREQUENCY" \
+              --initial-cash "$INITIAL_CASH" \
+              --output-prefix results/minervini_3y
+          else
+            python backtest.py \
+              --universe "$UNIVERSE" \
+              --years "$YEARS" \
+              --frequency "$FREQUENCY" \
+              --initial-cash "$INITIAL_CASH" \
+              --output-prefix results/minervini_3y
+          fi
+
+      # 9. 생성된 결과 파일 확인
+      - name: Check result files
+        if: always()
+        shell: bash
+        run: |
+          echo "=========================================="
+          echo "Generated files"
+          echo "=========================================="
+
+          if [ -d "results" ]; then
+            find results -maxdepth 1 -type f -print
+          else
+            echo "results directory not found"
+          fi
+
+      # 10. 요약 결과를 Actions 화면에 표시
+      - name: Add summary
+        if: success()
+        shell: bash
+        run: |
+          echo "# Minervini 3-Year Backtest" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## 실행 조건" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Universe: \`${{ steps.parameters.outputs.universe }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Years: \`${{ steps.parameters.outputs.years }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Frequency: \`${{ steps.parameters.outputs.frequency }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Initial cash: \`${{ steps.parameters.outputs.initial_cash }} USD\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## 결과 파일" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`minervini_3y_trades.csv\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`minervini_3y_equity.csv\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`minervini_3y_summary.json\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f "results/minervini_3y_summary.json" ]; then
+            echo "## 성과 요약 JSON" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat results/minervini_3y_summary.json >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # 11. 백테스트 결과를 Artifact로 저장
+      #
+      # 실행이 실패하더라도 생성된 결과 파일이 있으면 업로드 시도
+      - name: Upload backtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minervini-backtest-${{ github.run_number }}
+          path: |
+            results/*.csv
+            results/*.json
+          if-no-files-found: warn
+          retention-days: 30
