@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import time
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
+import requests
 import yfinance as yf
 
 
@@ -76,29 +78,62 @@ def clean_ticker(value: object) -> str:
     return str(value).strip().replace(".", "-").replace("/", "-").upper()
 
 
+REQUEST_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; MinerviniBacktest/1.0)",
+    "Accept": "text/csv,text/plain,*/*;q=0.8",
+}
+
+UNIVERSE_SOURCES = {
+    "SP500": (
+        "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/"
+        "master/data/constituents.csv",
+        ("Symbol", "Ticker"),
+        490,
+    ),
+    "NASDAQ100": (
+        "https://yfiua.github.io/index-constituents/constituents-nasdaq100.csv",
+        ("Symbol", "Ticker"),
+        90,
+    ),
+}
+
+
+def read_universe_csv(index_name: str) -> List[str]:
+    url, candidate_columns, minimum = UNIVERSE_SOURCES[index_name]
+    last_error: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            response = requests.get(url, headers=REQUEST_HEADERS, timeout=40)
+            response.raise_for_status()
+            frame = pd.read_csv(io.StringIO(response.text))
+            frame.columns = [str(c).strip() for c in frame.columns]
+            column = next((c for c in candidate_columns if c in frame.columns), None)
+            if column is None:
+                raise ValueError(f"티커 열을 찾지 못했습니다: {list(frame.columns)}")
+            values = sorted({clean_ticker(x) for x in frame[column].dropna()})
+            if len(values) < minimum:
+                raise ValueError(
+                    f"구성종목 수가 부족합니다: {index_name} {len(values)}개"
+                )
+            print(f"{index_name} 구성종목 수집: {len(values)}개")
+            return values
+        except Exception as exc:
+            last_error = exc
+            print(f"{index_name} 다운로드 재시도 {attempt}/3: {exc}")
+            if attempt < 3:
+                time.sleep(attempt * 3)
+    raise RuntimeError(f"{index_name} 구성종목을 가져오지 못했습니다: {last_error}")
+
+
 def get_universe(name: str) -> List[str]:
-    tickers: set[str] = set()
     name = name.upper()
-    if name in {"SP500", "COMBINED"}:
-        tables = pd.read_html("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
-        tickers.update(clean_ticker(x) for x in tables[0]["Symbol"].dropna())
-    if name in {"NASDAQ100", "COMBINED"}:
-        found = False
-        for table in pd.read_html("https://en.wikipedia.org/wiki/Nasdaq-100"):
-            for column in table.columns:
-                if str(column).strip().lower() in {"ticker", "symbol"}:
-                    values = [clean_ticker(x) for x in table[column].dropna()]
-                    if 90 <= len(values) <= 110:
-                        tickers.update(values)
-                        found = True
-                        break
-            if found:
-                break
-        if not found:
-            raise RuntimeError("Nasdaq-100 구성종목 표를 찾지 못했습니다.")
-    if not tickers:
-        raise ValueError(f"지원하지 않는 유니버스입니다: {name}")
-    return sorted(tickers)
+    if name == "SP500":
+        return read_universe_csv("SP500")
+    if name == "NASDAQ100":
+        return read_universe_csv("NASDAQ100")
+    if name == "COMBINED":
+        return sorted(set(read_universe_csv("SP500")) | set(read_universe_csv("NASDAQ100")))
+    raise ValueError(f"지원하지 않는 유니버스입니다: {name}")
 
 
 def extract_ticker(raw: pd.DataFrame, ticker: str) -> Optional[pd.DataFrame]:
