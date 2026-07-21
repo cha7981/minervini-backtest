@@ -1,7 +1,6 @@
 name: Minervini Date Range Backtest
 
 on:
-  # Actions 화면에서 직접 실행
   workflow_dispatch:
     inputs:
       start_date:
@@ -13,7 +12,7 @@ on:
       end_date:
         description: "백테스트 종료일, YYYY-MM-DD"
         required: true
-        default: "2026-01-01"
+        default: "2026-07-20"
         type: string
 
       universe:
@@ -42,12 +41,10 @@ on:
         type: string
 
 
-# 저장소 파일 읽기 권한
 permissions:
   contents: read
 
 
-# 동일 워크플로 중복 실행 방지
 concurrency:
   group: minervini-date-range-backtest
   cancel-in-progress: false
@@ -56,18 +53,14 @@ concurrency:
 jobs:
   backtest:
     name: Run Date Range Backtest
-
     runs-on: ubuntu-latest
-
-    # COMBINED 또는 일별 평가 시 실행시간 고려
     timeout-minutes: 180
 
     steps:
-      # 1. 저장소 파일 불러오기
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Python 3.12 설치
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -75,7 +68,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      # 3. 필요한 Python 패키지 설치
+
       - name: Install dependencies
         shell: bash
         run: |
@@ -84,8 +77,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 4. backtest.py 파일 존재 및 문법 확인
-      - name: Validate backtest code
+
+      - name: Validate repository files
         shell: bash
         run: |
           set -euo pipefail
@@ -95,39 +88,117 @@ jobs:
             exit 1
           fi
 
+          if [ ! -f "requirements.txt" ]; then
+            echo "::error::저장소 루트에 requirements.txt 파일이 없습니다."
+            exit 1
+          fi
+
           python -m py_compile backtest.py
 
-      # 5. 시작일, 종료일, 투자금 검증
-      - name: Validate input parameters
-        id: parameters
+          echo "backtest.py 문법 검사 완료"
+
+
+      - name: Show input parameters
         shell: bash
-        env:
-          INPUT_START_DATE: ${{ github.event.inputs.start_date }}
-          INPUT_END_DATE: ${{ github.event.inputs.end_date }}
-          INPUT_UNIVERSE: ${{ github.event.inputs.universe }}
-          INPUT_FREQUENCY: ${{ github.event.inputs.frequency }}
-          INPUT_INITIAL_CASH: ${{ github.event.inputs.initial_cash }}
         run: |
           set -euo pipefail
 
-          START_DATE="$INPUT_START_DATE"
-          END_DATE="$INPUT_END_DATE"
-          UNIVERSE="${INPUT_UNIVERSE:-SP500}"
-          FREQUENCY="${INPUT_FREQUENCY:-W-FRI}"
-          INITIAL_CASH="${INPUT_INITIAL_CASH:-100000}"
+          echo "=========================================="
+          echo "Minervini Backtest Parameters"
+          echo "=========================================="
+          echo "Start date   : ${{ inputs.start_date }}"
+          echo "End date     : ${{ inputs.end_date }}"
+          echo "Universe     : ${{ inputs.universe }}"
+          echo "Frequency    : ${{ inputs.frequency }}"
+          echo "Initial cash : ${{ inputs.initial_cash }} USD"
+          echo "=========================================="
 
-          python - "$START_DATE" "$END_DATE" "$INITIAL_CASH" <<'PY'
-          import sys
-          from datetime import date, datetime
 
-          start_text = sys.argv[1]
-          end_text = sys.argv[2]
-          cash_text = sys.argv[3]
+      - name: Run Minervini backtest
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          try:
-              start_date = datetime.strptime(
-                  start_text,
-                  "%Y-%m-%d",
-              ).date()
-          except ValueError:
-              raise SystemExit(
+          mkdir -p results
+
+          python backtest.py \
+            --start-date "${{ inputs.start_date }}" \
+            --end-date "${{ inputs.end_date }}" \
+            --universe "${{ inputs.universe }}" \
+            --frequency "${{ inputs.frequency }}" \
+            --initial-cash "${{ inputs.initial_cash }}" \
+            --output-prefix results/minervini_backtest
+
+
+      - name: Verify result files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "results/minervini_backtest_trades.csv" ]; then
+            echo "::error::거래내역 파일이 생성되지 않았습니다."
+            exit 1
+          fi
+
+          if [ ! -f "results/minervini_backtest_equity.csv" ]; then
+            echo "::error::자산곡선 파일이 생성되지 않았습니다."
+            exit 1
+          fi
+
+          if [ ! -f "results/minervini_backtest_summary.json" ]; then
+            echo "::error::성과요약 파일이 생성되지 않았습니다."
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "Generated result files"
+          echo "=========================================="
+
+          ls -lh results/minervini_backtest_trades.csv
+          ls -lh results/minervini_backtest_equity.csv
+          ls -lh results/minervini_backtest_summary.json
+
+
+      - name: Add result summary
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "# Minervini Backtest Result"
+            echo ""
+            echo "## 실행 조건"
+            echo ""
+            echo "- Start date: ${{ inputs.start_date }}"
+            echo "- End date: ${{ inputs.end_date }}"
+            echo "- Universe: ${{ inputs.universe }}"
+            echo "- Frequency: ${{ inputs.frequency }}"
+            echo "- Initial cash: ${{ inputs.initial_cash }} USD"
+            echo ""
+            echo "## 결과 파일"
+            echo ""
+            echo "- minervini_backtest_trades.csv"
+            echo "- minervini_backtest_equity.csv"
+            echo "- minervini_backtest_summary.json"
+            echo ""
+            echo "## 성과 요약"
+            echo ""
+            echo '```json'
+            cat results/minervini_backtest_summary.json
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Upload backtest results
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minervini-backtest-${{ github.run_number }}
+          path: |
+            results/minervini_backtest_trades.csv
+            results/minervini_backtest_equity.csv
+            results/minervini_backtest_summary.json
+          if-no-files-found: error
+          retention-days: 30
